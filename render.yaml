@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: hackathon-radar
+    runtime: python
+    buildCommand: ""
+    startCommand: "python3 app.py"
+    envVars:
+      - key: TINYFISH_API_KEY
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
