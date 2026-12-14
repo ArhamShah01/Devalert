@@ -1,5 +1,11 @@
 .env
 .env.*
+credentials.json
+token.json
+token.pickle
+client_secret*.json
+*.swp
+.venv/
 __pycache__/
 *.pyc
 .DS_Store

@@ -8,11 +8,33 @@ from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from http.cookies import SimpleCookie
+from urllib.parse import parse_qs, quote, urlparse
 from threading import Lock
 
 ROOT = Path(__file__).parent
 WEB = ROOT / "web"
+
+
+def load_local_env():
+    """Load simple KEY=value entries for local runs without overriding exports."""
+    env_file = ROOT / ".env"
+    if not env_file.exists():
+        return
+    try:
+        for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            name, value = line.split("=", 1)
+            name, value = name.strip(), value.strip()
+            if name and name not in os.environ:
+                os.environ[name] = value.strip("\"'")
+    except OSError:
+        return
+
+
+load_local_env()
 CLI_TIMEOUT = 35
 MAX_RESULTS_PER_SOURCE = 8
 MAX_SEARCH_PAGES = 2
@@ -453,12 +475,66 @@ class Handler(BaseHTTPRequestHandler):
     def send_json(self, payload, status=200):
         body = json.dumps(payload).encode(); self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+
+    def gmail_session(self, create=False):
+        cookies = SimpleCookie(self.headers.get("Cookie", ""))
+        cookie = cookies.get("hackathon_radar_gmail_session")
+        if cookie: return cookie.value, None
+        if not create: return "", None
+        session_id = str(uuid.uuid4())
+        secure = "; Secure" if os.getenv("APP_BASE_URL", "").startswith("https://") else ""
+        return session_id, f"hackathon_radar_gmail_session={session_id}; Path=/; HttpOnly; SameSite=Lax{secure}"
+
+    def send_redirect(self, location, cookie=None):
+        self.send_response(302); self.send_header("Location", location)
+        if cookie: self.send_header("Set-Cookie", cookie)
+        self.send_header("Content-Length", "0"); self.end_headers()
+
     def do_GET(self):
         path = urlparse(self.path).path
-        if path == "/api/health": self.send_json({"ok": True, "supabase_configured": bool(os.getenv("SUPABASE_URL") and os.getenv("SUPABASE_ANON_KEY"))}); return
+        if path == "/api/health":
+            from gmail_integration import configured as gmail_configured
+            self.send_json({"ok": True, "supabase_configured": bool(os.getenv("SUPABASE_URL") and os.getenv("SUPABASE_ANON_KEY")), "gmail_configured": gmail_configured()}); return
         if path == "/api/sources": self.send_json({"sources": source_catalog()}); return
         if path == "/api/monitors":
             try: self.send_json(run_cli(["monitor", "list"], timeout=25, cache_ttl=0, retries=0))
+            except Exception as exc: self.send_json({"error": str(exc)}, 500)
+            return
+        if path == "/api/gmail/status":
+            from gmail_integration import status as gmail_status
+            session_id, _ = self.gmail_session(); self.send_json(gmail_status(session_id)); return
+        if path == "/api/gmail/auth":
+            try:
+                from gmail_integration import begin_auth
+                session_id, cookie = self.gmail_session(create=True)
+                callback_uri = None
+                host = self.headers.get("Host", "")
+                configured_uri = os.getenv("GOOGLE_REDIRECT_URI") or os.getenv("APP_BASE_URL", "")
+                configured_host = urlparse(configured_uri).netloc
+                local_host = host.startswith(("localhost", "127.0.0.1", "[::1]"))
+                if local_host and configured_host and configured_host != host:
+                    callback_uri = f"http://{host}/api/gmail/callback"
+                self.send_redirect(begin_auth(session_id, callback_uri), cookie)
+            except Exception as exc: self.send_json({"error": str(exc)}, 500)
+            return
+        if path == "/api/gmail/callback":
+            params = parse_qs(urlparse(self.path).query)
+            if params.get("error"): self.send_redirect("/?gmail=denied"); return
+            try:
+                from gmail_integration import finish_auth
+                session_id, cookie = self.gmail_session()
+                finish_auth(session_id, params.get("state", [""])[0], params.get("code", [""])[0])
+                self.send_redirect("/?gmail=connected", cookie)
+            except Exception as exc:
+                print(f"Gmail OAuth callback failed: {exc}", flush=True)
+                self.send_redirect(f"/?gmail=error&message={quote(str(exc))}")
+            return
+        if path == "/api/gmail/emails":
+            try:
+                from gmail_integration import search as gmail_search
+                session_id, _ = self.gmail_session(); params = parse_qs(urlparse(self.path).query)
+                self.send_json(gmail_search(session_id, params.get("q", [""])[0], max_results=50))
+            except PermissionError as exc: self.send_json({"error": str(exc)}, 401)
             except Exception as exc: self.send_json({"error": str(exc)}, 500)
             return
         file = WEB / ("index.html" if path == "/" else path.removeprefix("/"))
@@ -472,7 +548,14 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/search": self.send_json(search_events(payload)); return
             if path == "/api/research": self.send_json(research_brief(payload)); return
             if path == "/api/monitors": self.send_json(create_monitor(payload)); return
+            if path == "/api/gmail/emails":
+                from gmail_integration import search as gmail_search
+                session_id, _ = self.gmail_session(); self.send_json(gmail_search(session_id, payload.get("query", ""), payload.get("profile") or {}, 50)); return
+            if path == "/api/gmail/disconnect":
+                from gmail_integration import disconnect
+                session_id, _ = self.gmail_session(); disconnect(session_id); self.send_json({"ok": True}); return
             self.send_json({"error": "Not found"}, 404)
+        except PermissionError as exc: self.send_json({"error": str(exc)}, 401)
         except subprocess.TimeoutExpired: self.send_json({"error": "A TinyFish source timed out; rerun with fewer sources."}, 504)
         except Exception as exc: self.send_json({"error": str(exc)}, 500)
 
