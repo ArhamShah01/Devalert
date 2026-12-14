@@ -38,7 +38,20 @@ load_local_env()
 CLI_TIMEOUT = 35
 MAX_RESULTS_PER_SOURCE = 8
 MAX_SEARCH_PAGES = 2
-MAX_AGENT_RESULTS_PER_SOURCE = 4
+
+
+def bounded_int_setting(name, default, minimum, maximum):
+    try:
+        return max(minimum, min(maximum, int(os.getenv(name, str(default)))))
+    except (TypeError, ValueError):
+        return default
+
+
+# Search and Fetch remain the primary pipeline for every candidate. TinyAgent
+# is enrichment, so keep it bounded to prevent a slow browser extraction from
+# making the whole multi-source search appear stuck.
+MAX_AGENT_RESULTS_PER_SOURCE = bounded_int_setting("TINYFISH_AGENT_RESULTS_PER_SOURCE", 0, 0, 4)
+AGENT_TIMEOUT_SECONDS = bounded_int_setting("TINYFISH_AGENT_TIMEOUT_SECONDS", 35, 15, 70)
 CACHE_TTL_SECONDS = 15 * 60
 CLI_CACHE, CLI_CACHE_LOCK = {}, Lock()
 AGENT_AVAILABLE = None
@@ -294,12 +307,14 @@ def agent_extract(url, profile):
             "Return the requested structured fields, preserve eligibility wording, and never guess missing values.")
     args = ["agent", "run", "--url", url, "--sync", "--browser-profile", "lite", "--output-schema", json.dumps(EVENT_SCHEMA), goal]
     try:
-        raw = run_cli(args, timeout=70, cache_ttl=CACHE_TTL_SECONDS, retries=0)
+        raw = run_cli(args, timeout=AGENT_TIMEOUT_SECONDS, cache_ttl=CACHE_TTL_SECONDS, retries=0)
         AGENT_AVAILABLE = True
         return raw if isinstance(raw, dict) else {}
     except Exception as exc:
         message = str(exc).lower()
-        if "403" in message or "not enabled" in message or "beta" in message: AGENT_AVAILABLE = False
+        if ("403" in message or "not enabled" in message or "beta" in message
+                or "timeout" in message or "timed out" in message):
+            AGENT_AVAILABLE = False
         raise
 
 def fallback_fields(evidence, result, profile):
